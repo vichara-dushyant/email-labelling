@@ -9,15 +9,25 @@ async def build_service(creds: Credentials):
     return await asyncio.to_thread(build, "gmail", "v1", credentials=creds)
 
 
-async def list_inbox_emails(service, limit: int = 2) -> list[dict]:
+async def list_inbox_emails(
+    service,
+    limit: int = 2,
+    skip_ids: set[str] | None = None,
+) -> list[dict]:
+    skip_ids = skip_ids or set()
+    # fetch a larger candidate pool so we can skip already-processed emails
+    fetch_size = max(limit + len(skip_ids), 20)
     raw = await asyncio.to_thread(
         lambda: service.users().messages()
-        .list(userId="me", labelIds=["INBOX"], maxResults=limit)
+        .list(userId="me", labelIds=["INBOX"], maxResults=fetch_size)
         .execute()
     )
-    messages = raw.get("messages", [])[:limit]
+    candidates = [m for m in raw.get("messages", []) if m["id"] not in skip_ids]
+
     results = []
-    for msg in messages:
+    for msg in candidates:
+        if len(results) >= limit:
+            break
         detail = await asyncio.to_thread(
             lambda m=msg: service.users().messages()
             .get(userId="me", id=m["id"], format="full")

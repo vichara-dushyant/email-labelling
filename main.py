@@ -1,31 +1,45 @@
 import logging
 import os
+from contextlib import asynccontextmanager
 
+from beanie import init_beanie
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel
 
+from libs.config import get_configs
+from libs.schema.labelled_email_schema import LabelledEmail
+from libs.schema.unibox_users_schema import UniboxUser
 from services.categorize import categorize
 from services.gmail_api import build_service, list_inbox_emails
-from services.gmail_auth import finish_oauth, get_credentials, start_oauth
+from services.gmail_auth import get_credentials
 from services.gmail_labels import apply_label, ensure_labels
+from services.onboarding import run_onboarding
+from src.routes.gmail_auth_routes import router as gmail_auth_router
 
 load_dotenv()
-# Required so Google OAuth works over plain HTTP in local dev
-os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")  # allow HTTP in local dev
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Email Labeller")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    cfg = get_configs()
+    client = AsyncIOMotorClient(cfg.mongodb_url)
+    await init_beanie(database=client[cfg.mongodb_db_name], document_models=[UniboxUser, LabelledEmail])
+    yield
+    client.close()
+
+
+app = FastAPI(title="Email Labeller", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="static"), name="static")
+app.include_router(gmail_auth_router)
 
-
-# ---------------------------------------------------------------------------
-# UI
-# ---------------------------------------------------------------------------
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
@@ -33,38 +47,54 @@ async def index():
         return f.read()
 
 
-# ---------------------------------------------------------------------------
-# OAuth flow
-# ---------------------------------------------------------------------------
+@app.get("/emails/{user_email}")
+async def get_labelled_emails(user_email: str, since: str | None = None):
+    from datetime import datetime, timezone
+    query = LabelledEmail.find(LabelledEmail.user_email == user_email)
+    if since:
+        try:
+            parsed = datetime.fromisoformat(since)
+            # Normalize to naive UTC regardless of whether tzinfo was present
+            if parsed.tzinfo is not None:
+                since_dt = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+            else:
+                since_dt = parsed
+            query = query.find(LabelledEmail.labelled_at >= since_dt)
+        except ValueError:
+            pass
+    emails = await query.to_list()
+    return {
+        "user_email": user_email,
+        "total": len(emails),
+        "emails": [
+            {
+                "subject": e.subject,
+                "sender": e.sender,
+                "snippet": e.snippet,
+                "body": e.body,
+                "label": e.label,
+                "status": e.status,
+                "labelled_at": e.labelled_at.isoformat(),
+                **({"error": e.error} if e.error else {}),
+            }
+            for e in emails
+        ],
+    }
 
-@app.get("/auth/start")
-async def auth_start(request: Request):
-    if not os.path.exists("client_secret.json"):
-        raise HTTPException(
-            status_code=500,
-            detail="client_secret.json not found. Download it from Google Cloud Console "
-                   "(APIs & Services > Credentials > OAuth 2.0 Client > Download JSON) "
-                   "and place it in the project root.",
-        )
-    redirect_uri = str(request.base_url) + "auth/callback"
-    auth_url = start_oauth(redirect_uri)
-    return RedirectResponse(auth_url)
+
+class RunRequest(BaseModel):
+    user_email: str
 
 
-@app.get("/auth/callback")
-async def auth_callback(request: Request):
-    state = request.query_params.get("state", "")
-    code = request.query_params.get("code", "")
-    try:
-        email = finish_oauth(state, code)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return RedirectResponse(f"/?email={email}&connected=true")
+@app.post("/run")
+async def run(req: RunRequest):
+    user = await UniboxUser.find_one(UniboxUser.primary_email == req.user_email)
+    if not user:
+        raise HTTPException(status_code=404, detail="Account not connected. Please connect your Gmail account first.")
+    results = await run_onboarding(user_id=user.user_id, user_email=req.user_email, limit=2) #####update it as you want
+    labelled = sum(1 for r in results if r["status"] == "success")
+    return {"labelled": labelled, "total": len(results), "results": results}
 
-
-# ---------------------------------------------------------------------------
-# Labelling
-# ---------------------------------------------------------------------------
 
 class OnboardRequest(BaseModel):
     user_email: str
@@ -74,7 +104,7 @@ class OnboardRequest(BaseModel):
 async def onboard(req: OnboardRequest):
     try:
         creds = await get_credentials(req.user_email)
-    except FileNotFoundError as exc:
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
     service = await build_service(creds)
