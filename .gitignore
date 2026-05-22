@@ -9,6 +9,7 @@ venv/
 ENV/
 env.bak/
 
+settings.local.json
 uploads/
 .venv/
 models/
